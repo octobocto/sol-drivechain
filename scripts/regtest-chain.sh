@@ -19,6 +19,7 @@ ROOT="${ROOT:-$HOME/sol-regtest}"
 SLOT="${SLOT:-8}"
 MINE_INTERVAL="${MINE_INTERVAL:-60}"
 BMM_CONFIRMATIONS="${BMM_CONFIRMATIONS:-6}"
+DEPOSIT_CONFIRMATIONS="${DEPOSIT_CONFIRMATIONS:-6}"
 
 # The Bitcoin side. Every port sits away from the one-shot test and from any
 # node of the host.
@@ -79,7 +80,7 @@ start_process() {
     return 0
   fi
   mkdir -p "$RUN"
-  nohup "$@" > "$ROOT/$name.log" 2>&1 &
+  nohup "$@" >> "$ROOT/$name.log" 2>&1 &
   echo $! > "$pid_file"
   echo "$name runs as $(cat "$pid_file")"
 }
@@ -120,6 +121,15 @@ wait_for_solana() {
   fail "the Solana chain did not become healthy. See $ROOT/validator.log"
 }
 
+# The enforcer opens its port before it syncs, and a status call fails until then.
+wait_for_enforcer() {
+  for _ in $(seq 1 300); do
+    "$D" status $E >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  fail "the enforcer did not sync. See $ROOT/bitcoin-stack/enforcer/enforcer.log"
+}
+
 slot_is_active() {
   "$D" status $E 2>/dev/null | grep -qE "^slot $SLOT .* active at"
 }
@@ -139,6 +149,7 @@ claim_slot() {
 
 # Mines until the enforcer wallet holds the coins of the faucet and a margin.
 # A coinbase takes 100 blocks to mature, so a fresh chain mines a few hundred.
+# The regtest subsidy halves each 150 blocks, so a tall chain pays no coinbase.
 fund_wallet() {
   local want balance
   want=$(( (FAUCET_BTC + 10) * 100000000 ))
@@ -165,10 +176,11 @@ fund_faucet() {
     echo "the faucet holds $balance lamports"
     return 0
   fi
+  fund_wallet
   echo "pegging $FAUCET_BTC BTC into the faucet $pubkey"
   "$D" deposit $E --pubkey "$pubkey" --sats "$want" >/dev/null
-  "$D" mine $E --blocks 2 --address "$(new_address)" >/dev/null
-  for _ in $(seq 1 40); do
+  "$D" mine $E --blocks $((DEPOSIT_CONFIRMATIONS + 2)) --address "$(new_address)" >/dev/null
+  for _ in $(seq 1 120); do
     balance="$("$SOLANA" -u "$SOLANA_URL" balance "$pubkey" --lamports 2>/dev/null | awk '{print $1}')"
     [ "${balance:-0}" -ge $((want * 10)) ] && break
     sleep 3
@@ -193,16 +205,18 @@ up() {
 
   echo "== the Bitcoin node and the enforcer"
   ROOT="$ROOT/bitcoin-stack" bash "$HERE/regtest.sh" start
+  wait_for_enforcer
 
   echo "== the sidechain slot"
   claim_slot
-  fund_wallet
 
   echo "== the Solana chain"
   if [ ! -d "$ROOT/ledger" ]; then
+    fund_wallet
     NETWORK=regtest LEDGER="$ROOT/ledger" KEYS="$ROOT/keys" \
       ECASH_START_HEIGHT="$(btc getblockcount)" BMM_SKIP_BLOCKS=2 \
       SIDECHAIN_SLOT="$SLOT" BMM_CONFIRMATIONS="$BMM_CONFIRMATIONS" \
+      DEPOSIT_CONFIRMATIONS="$DEPOSIT_CONFIRMATIONS" \
       bash "$REPO/genesis/build-genesis.sh" >/dev/null
   fi
   start_process validator env \
