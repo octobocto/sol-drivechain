@@ -134,10 +134,18 @@ index 57ac688..6392ac8 100644
  solana-accounts-db = { workspace = true }
  solana-address-lookup-table-interface = { workspace = true }
 diff --git a/core/src/banking_stage/consumer.rs b/core/src/banking_stage/consumer.rs
-index 9c1e4e5..d9287fa 100644
+index 9c1e4e5..23a6076 100644
 --- a/core/src/banking_stage/consumer.rs
 +++ b/core/src/banking_stage/consumer.rs
-@@ -478,12 +478,17 @@ impl Consumer {
+@@ -5,6 +5,7 @@ use {
+         qos_service::QosService,
+         scheduler_messages::MaxAge,
+     },
++    solana_account::ReadableAccount,
+     solana_fee::FeeFeatures,
+     solana_measure::measure_us,
+     solana_poh::{
+@@ -478,17 +479,34 @@ impl Consumer {
      ) -> Result<(), TransactionError> {
          let fee_payer = transaction.fee_payer();
          let transaction_configuration = transaction.transaction_configuration(&bank.feature_set)?;
@@ -147,8 +155,10 @@ index 9c1e4e5..d9287fa 100644
 -            transaction_configuration.priority_fee_lamports,
 -            FeeFeatures::from(bank.feature_set.as_ref()),
 -        );
+-        let (mut fee_payer_account, _slot) = bank
 +        // sol-drivechain: the same waiver as the bank gives a staked vote.
-+        let fee = if bank.is_staked_vote(transaction) {
++        let staked_vote = bank.is_staked_vote(transaction);
++        let fee = if staked_vote {
 +            transaction_configuration.priority_fee_lamports
 +        } else {
 +            solana_fee::calculate_fee(
@@ -158,10 +168,27 @@ index 9c1e4e5..d9287fa 100644
 +                FeeFeatures::from(bank.feature_set.as_ref()),
 +            )
 +        };
-         let (mut fee_payer_account, _slot) = bank
++        // sol-drivechain: a staked vote pays nothing, so it lands from an empty identity.
++        let free = staked_vote && fee == 0;
++        let Some((mut fee_payer_account, _slot)) = bank
              .rc
              .accounts
-@@ -552,6 +557,78 @@ mod tests {
+             .load_with_fixed_root(&bank.ancestors, fee_payer)
+-            .ok_or(TransactionError::AccountNotFound)?;
++        else {
++            return if free {
++                Ok(())
++            } else {
++                Err(TransactionError::AccountNotFound)
++            };
++        };
++        if free && fee_payer_account.lamports() == 0 {
++            return Ok(());
++        }
+ 
+         validate_fee_payer(
+             &mut fee_payer_account,
+@@ -552,6 +570,80 @@ mod tests {
          test_case::test_case,
      };
  
@@ -203,12 +230,12 @@ index 9c1e4e5..d9287fa 100644
 +                _ => keys.vote_keypair.insecure_clone(),
 +            }
 +        };
-+        let fee_check = |keys: &ValidatorVoteKeypairs, legacy: bool| {
++        let minimum = bank.get_minimum_balance_for_rent_exemption(0);
++        let fee_check = |keys: &ValidatorVoteKeypairs, legacy: bool, lamports: u64| {
 +            let voter = voter_of(keys);
-+            let minimum = bank.get_minimum_balance_for_rent_exemption(0);
 +            bank.store_account(
 +                &voter.pubkey(),
-+                &AccountSharedData::new(minimum, 0, &system_program::id()),
++                &AccountSharedData::new(lamports, 0, &system_program::id()),
 +            );
 +            let instruction = if legacy {
 +                vote_instruction::vote(
@@ -232,9 +259,11 @@ index 9c1e4e5..d9287fa 100644
 +                ));
 +            Consumer::check_fee_payer_unlocked(&bank, &tx, &mut TransactionErrorMetrics::default())
 +        };
-+        assert_eq!(fee_check(&staked, false), Ok(()));
-+        assert!(fee_check(&staked, true).is_err());
-+        assert!(fee_check(&unstaked, false).is_err());
++        for lamports in [minimum, 0] {
++            assert_eq!(fee_check(&staked, false, lamports), Ok(()));
++            assert!(fee_check(&staked, true, lamports).is_err());
++            assert!(fee_check(&unstaked, false, lamports).is_err());
++        }
 +    }
 +
      struct TestFrame {
@@ -2497,10 +2526,10 @@ index c8399cb..ba8e983 100644
                  && let Some(feature) = feature::state::from_account(&account)
 diff --git a/runtime/src/bank/bmm.rs b/runtime/src/bank/bmm.rs
 new file mode 100644
-index 0000000..ab6acc7
+index 0000000..350a963
 --- /dev/null
 +++ b/runtime/src/bank/bmm.rs
-@@ -0,0 +1,1155 @@
+@@ -0,0 +1,1192 @@
 +//! sol-drivechain: the settle and credit pre-checks.
 +//!
 +//! `settle_bmm(H, M, S)` pays the payee of the commitment in eCash block M at
@@ -3643,6 +3672,43 @@ index 0000000..ab6acc7
 +        let paid = tower_sync(&unstaked, 5, Hash::default());
 +        assert!(matches!(landed(&paid), Some(Err(_))));
 +        assert!(bank.get_balance(&unstaked_payer) < unstaked_balance);
++    }
++
++    #[test]
++    fn a_staked_vote_lands_from_an_empty_identity() {
++        let keys = ValidatorVoteKeypairs::new_rand();
++        let genesis = create_genesis_config_with_vote_accounts(
++            1_000_000_000_000,
++            &[&keys],
++            vec![1_000_000_000],
++        );
++        let (parent, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis.genesis_config);
++        let identity = &keys.node_keypair;
++        parent.store_account(&identity.pubkey(), &AccountSharedData::default());
++        parent.freeze();
++        let bank = Bank::new_from_parent_with_bank_forks(
++            bank_forks.as_ref(),
++            parent.clone(),
++            SlotLeader::default(),
++            1,
++        );
++        let authority = voter_of(&bank, &keys);
++        let mut signers = vec![identity];
++        if authority.pubkey() != identity.pubkey() {
++            signers.push(&authority);
++        }
++        let vote = Transaction::new_signed_with_payer(
++            &[vote_instruction::tower_sync(
++                &keys.vote_keypair.pubkey(),
++                &authority.pubkey(),
++                TowerSync::new_from_slot(0, parent.hash()),
++            )],
++            Some(&identity.pubkey()),
++            &signers,
++            bank.last_blockhash(),
++        );
++        assert_eq!(bank.process_transaction(&vote), Ok(()));
++        assert_eq!(bank.get_balance(&identity.pubkey()), 0);
 +    }
 +
 +    #[test]
@@ -11735,10 +11801,10 @@ index 0000000..e945047
 +    }
 +}
 diff --git a/svm/src/account_loader.rs b/svm/src/account_loader.rs
-index b395d0f..3f467c3 100644
+index b395d0f..638b054 100644
 --- a/svm/src/account_loader.rs
 +++ b/svm/src/account_loader.rs
-@@ -76,6 +76,10 @@ pub(crate) enum TransactionLoadResult {
+@@ -76,6 +76,12 @@ pub(crate) enum TransactionLoadResult {
  pub struct CheckedTransactionDetails {
      pub(crate) nonce_address: Option<Pubkey>,
      pub(crate) compute_budget_and_limits: SVMTransactionExecutionAndFeeBudgetLimits,
@@ -11746,22 +11812,26 @@ index b395d0f..3f467c3 100644
 +    /// same way as the instructions sysvar. The loader puts it in place of
 +    /// the stored account with the same key.
 +    pub(crate) runtime_account: Option<(Pubkey, AccountSharedData)>,
++    /// sol-drivechain: true for a staked vote, which pays no signature fee.
++    pub(crate) fee_waived: bool,
  }
  
  #[cfg(feature = "dev-context-only-utils")]
-@@ -88,6 +92,7 @@ impl Default for CheckedTransactionDetails {
+@@ -88,6 +94,8 @@ impl Default for CheckedTransactionDetails {
                  loaded_accounts_data_size_limit: 32,
                  fee_details: FeeDetails::default(),
              },
 +            runtime_account: None,
++            fee_waived: false,
          }
      }
  }
-@@ -100,8 +105,54 @@ impl CheckedTransactionDetails {
+@@ -100,8 +108,56 @@ impl CheckedTransactionDetails {
          Self {
              nonce_address,
              compute_budget_and_limits,
 +            runtime_account: None,
++            fee_waived: false,
          }
      }
 +
@@ -11778,6 +11848,7 @@ index b395d0f..3f467c3 100644
 +            .fee_details
 +            .prioritization_fee();
 +        self.compute_budget_and_limits.fee_details = FeeDetails::new(0, prioritization_fee);
++        self.fee_waived = true;
 +        self
 +    }
 +
@@ -11812,7 +11883,7 @@ index b395d0f..3f467c3 100644
  }
  
  #[derive(PartialEq, Eq, Debug, Clone)]
-@@ -709,6 +760,50 @@ mod tests {
+@@ -709,6 +765,50 @@ mod tests {
          },
      };
  
@@ -11864,19 +11935,22 @@ index b395d0f..3f467c3 100644
          let _ = env_logger::Builder::from_env(env_logger::Env::new().default_filter_or("error"))
              .format_timestamp_nanos()
 diff --git a/svm/src/transaction_processor.rs b/svm/src/transaction_processor.rs
-index 460a4d9..29b7c7b 100644
+index 460a4d9..0662724 100644
 --- a/svm/src/transaction_processor.rs
 +++ b/svm/src/transaction_processor.rs
-@@ -3,7 +3,7 @@ use {
+@@ -1,8 +1,9 @@
+ use {
+     crate::{
          account_loader::{
-             AccountLoader, CheckedTransactionDetails, LoadedTransaction, TransactionCheckResult,
-             TransactionLoadResult, ValidatedTransactionDetails, load_transaction,
--            update_rent_exempt_status_for_account, validate_fee_payer,
-+            place_runtime_account, update_rent_exempt_status_for_account, validate_fee_payer,
+-            AccountLoader, CheckedTransactionDetails, LoadedTransaction, TransactionCheckResult,
+-            TransactionLoadResult, ValidatedTransactionDetails, load_transaction,
++            AccountLoader, CheckedTransactionDetails, LoadedTransaction, LoadedTransactionAccount,
++            TRANSACTION_ACCOUNT_BASE_SIZE, TransactionCheckResult, TransactionLoadResult,
++            ValidatedTransactionDetails, load_transaction, place_runtime_account,
+             update_rent_exempt_status_for_account, validate_fee_payer,
          },
          account_overrides::AccountOverrides,
-         message_processor::process_message,
-@@ -465,6 +465,13 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+@@ -465,6 +466,13 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
          // in the same batch may modify the same accounts. Transaction order is
          // preserved within entries written to the ledger.
          for (tx, check_result) in sanitized_txs.iter().zip(check_results) {
@@ -11890,7 +11964,7 @@ index 460a4d9..29b7c7b 100644
              let (validate_result, validate_fees_us) =
                  measure_us!(check_result.and_then(|tx_details| {
                      Self::validate_transaction_nonce_and_fee_payer(
-@@ -482,12 +489,15 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+@@ -482,12 +490,15 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
              execute_timings
                  .saturating_add_in_place(ExecuteTimingType::ValidateFeesUs, validate_fees_us);
  
@@ -11912,14 +11986,129 @@ index 460a4d9..29b7c7b 100644
              ));
              load_us = load_us.saturating_add(single_load_us);
  
-@@ -687,6 +697,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+@@ -687,6 +698,8 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
          let CheckedTransactionDetails {
              nonce_address,
              compute_budget_and_limits,
 +            runtime_account: _,
++            fee_waived,
          } = checked_details;
  
          // If this is a nonce transaction, validate the nonce info.
+@@ -713,6 +726,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+             message,
+             nonce_info,
+             compute_budget_and_limits,
++            fee_waived,
+             rent,
+             relax_post_exec_min_balance_check,
+             error_counters,
+@@ -727,34 +741,46 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
+         message: &impl SVMMessage,
+         nonce_info: Option<NonceInfo>,
+         compute_budget_and_limits: SVMTransactionExecutionAndFeeBudgetLimits,
++        fee_waived: bool,
+         rent: &Rent,
+         relax_post_exec_min_balance_check: bool,
+         error_counters: &mut TransactionErrorMetrics,
+     ) -> TransactionResult<ValidatedTransactionDetails> {
+         let fee_payer_address = message.fee_payer();
++        let fee = compute_budget_and_limits.fee_details.total_fee();
++        // sol-drivechain: a staked vote pays nothing, so it lands from an empty identity.
++        let free = fee_waived && fee == 0;
+ 
+         // We *must* use load_transaction_account() here because *this* is when the fee-payer
+         // is loaded for the transaction. Transaction loading skips the first account and
+         // loads (and thus inspects) all others normally.
+-        let Some(mut loaded_fee_payer) =
+-            account_loader.load_transaction_account(fee_payer_address, true)
+-        else {
+-            error_counters.account_not_found += 1;
+-            return Err(TransactionError::AccountNotFound);
+-        };
++        let mut loaded_fee_payer =
++            match account_loader.load_transaction_account(fee_payer_address, true) {
++                Some(loaded_fee_payer) => loaded_fee_payer,
++                None if free => LoadedTransactionAccount {
++                    loaded_size: TRANSACTION_ACCOUNT_BASE_SIZE,
++                    account: AccountSharedData::default(),
++                },
++                None => {
++                    error_counters.account_not_found += 1;
++                    return Err(TransactionError::AccountNotFound);
++                }
++            };
+ 
+         let fee_payer_loaded_rent_epoch = loaded_fee_payer.account.rent_epoch();
+         update_rent_exempt_status_for_account(rent, &mut loaded_fee_payer.account);
+ 
+-        let fee_payer_index = 0;
+-        validate_fee_payer(
+-            &mut loaded_fee_payer.account,
+-            fee_payer_index,
+-            error_counters,
+-            rent,
+-            compute_budget_and_limits.fee_details.total_fee(),
+-            relax_post_exec_min_balance_check,
+-        )?;
++        if !(free && loaded_fee_payer.account.lamports() == 0) {
++            let fee_payer_index = 0;
++            validate_fee_payer(
++                &mut loaded_fee_payer.account,
++                fee_payer_index,
++                error_counters,
++                rent,
++                fee,
++                relax_post_exec_min_balance_check,
++            )?;
++        }
+ 
+         // Capture fee-subtracted fee payer account and next nonce account state
+         // to commit if transaction execution fails.
+@@ -2229,6 +2255,43 @@ mod tests {
+         assert_eq!(result, Err(TransactionError::AccountNotFound));
+     }
+ 
++    #[test]
++    fn a_staked_vote_needs_no_fee_payer_account() {
++        let message =
++            new_unchecked_sanitized_message(Message::new(&[], Some(&Pubkey::new_unique())));
++        let mock_bank = MockBankCallback::default();
++        let mut account_loader = (&mock_bank).into();
++        let mut error_counters = TransactionErrorMetrics::default();
++        let checked = CheckedTransactionDetails::new(
++            None,
++            SVMTransactionExecutionAndFeeBudgetLimits {
++                fee_details: FeeDetails::new(5000, 0),
++                ..SVMTransactionExecutionAndFeeBudgetLimits::default()
++            },
++        )
++        .without_signature_fee();
++        let result =
++            TransactionBatchProcessor::<TestForkGraph>::validate_transaction_nonce_and_fee_payer(
++                &mut account_loader,
++                &message,
++                checked,
++                &Hash::default(),
++                5000,
++                &Rent::default(),
++                mock_bank.feature_set.relax_post_exec_min_balance_check,
++                false,
++                &mut error_counters,
++            )
++            .unwrap();
++
++        assert_eq!(error_counters.account_not_found.0, 0);
++        assert_eq!(result.fee_details.total_fee(), 0);
++        assert_eq!(
++            result.loaded_fee_payer_account.account,
++            AccountSharedData::default()
++        );
++    }
++
+     #[test]
+     fn test_validate_transaction_fee_payer_insufficient_funds() {
+         let lamports_per_signature = 5000;
 diff --git a/validator/Cargo.toml b/validator/Cargo.toml
 index 2b88952..d0ee0e7 100644
 --- a/validator/Cargo.toml
