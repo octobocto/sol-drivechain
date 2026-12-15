@@ -120,6 +120,15 @@ wait_for_solana() {
   fail "the Solana chain did not become healthy. See $ROOT/validator.log"
 }
 
+# The enforcer opens its port before it syncs, and a status call fails until then.
+wait_for_enforcer() {
+  for _ in $(seq 1 300); do
+    "$D" status $E >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  fail "the enforcer did not sync. See $ROOT/bitcoin-stack/enforcer/enforcer.log"
+}
+
 slot_is_active() {
   "$D" status $E 2>/dev/null | grep -qE "^slot $SLOT .* active at"
 }
@@ -193,6 +202,7 @@ up() {
 
   echo "== the Bitcoin node and the enforcer"
   ROOT="$ROOT/bitcoin-stack" bash "$HERE/regtest.sh" start
+  wait_for_enforcer
 
   echo "== the sidechain slot"
   claim_slot
