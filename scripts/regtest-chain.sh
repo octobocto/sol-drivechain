@@ -19,6 +19,7 @@ ROOT="${ROOT:-$HOME/sol-regtest}"
 SLOT="${SLOT:-8}"
 MINE_INTERVAL="${MINE_INTERVAL:-60}"
 BMM_CONFIRMATIONS="${BMM_CONFIRMATIONS:-6}"
+DEPOSIT_CONFIRMATIONS="${DEPOSIT_CONFIRMATIONS:-6}"
 
 # The Bitcoin side. Every port sits away from the one-shot test and from any
 # node of the host.
@@ -178,8 +179,8 @@ fund_faucet() {
   fund_wallet
   echo "pegging $FAUCET_BTC BTC into the faucet $pubkey"
   "$D" deposit $E --pubkey "$pubkey" --sats "$want" >/dev/null
-  "$D" mine $E --blocks 2 --address "$(new_address)" >/dev/null
-  for _ in $(seq 1 40); do
+  "$D" mine $E --blocks $((DEPOSIT_CONFIRMATIONS + 2)) --address "$(new_address)" >/dev/null
+  for _ in $(seq 1 120); do
     balance="$("$SOLANA" -u "$SOLANA_URL" balance "$pubkey" --lamports 2>/dev/null | awk '{print $1}')"
     [ "${balance:-0}" -ge $((want * 10)) ] && break
     sleep 3
@@ -215,6 +216,7 @@ up() {
     NETWORK=regtest LEDGER="$ROOT/ledger" KEYS="$ROOT/keys" \
       ECASH_START_HEIGHT="$(btc getblockcount)" BMM_SKIP_BLOCKS=2 \
       SIDECHAIN_SLOT="$SLOT" BMM_CONFIRMATIONS="$BMM_CONFIRMATIONS" \
+      DEPOSIT_CONFIRMATIONS="$DEPOSIT_CONFIRMATIONS" \
       bash "$REPO/genesis/build-genesis.sh" >/dev/null
   fi
   start_process validator env \
