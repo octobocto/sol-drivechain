@@ -316,7 +316,7 @@ only makes blocks.
 | Part | What it does |
 |---|---|
 | Treasury | Every fee goes to the treasury, not to the leader. |
-| Vote fee | A simple vote with one TowerSync or UpdateVoteState instruction pays no signature fee only when its vote account holds at least 0.1% of the epoch stake and its authorized voter signs it. Such a vote lands only when it succeeds, and a block that holds a free vote that fails is dead. Every other tx pays. Alpenglow stays off, so votes are txs. |
+| Vote fee | A simple vote with one TowerSync or UpdateVoteState instruction pays no signature fee only when its vote account holds at least 0.1% of the epoch stake and its authorized voter signs it. Its fee payer can hold no lamports. Such a vote lands only when it succeeds, and a block that holds a free vote that fails is dead. Every other tx pays. Alpenglow stays off, so votes are txs. |
 | `sol-drivechain-bmm` | A view of the active eCash chain, filled from the local enforcer. |
 | Settle check | For each tx with a top-level `settle_bmm(H, M, S)`, the bank asks the view. It passes only when M is the active block at H. A leader needs N + 2 blocks on top, and replay needs N. |
 | Credit check | For each tx with a top-level `credit_deposits(H, M, ...)`, the bank asks the view for the deposits of M, after D confirmations. A leader needs two more. |
