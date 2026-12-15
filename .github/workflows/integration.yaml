@@ -165,9 +165,10 @@ jobs:
         run: cargo build --release --manifest-path daemon/Cargo.toml
 
       - name: Two validators in network namespaces
-        # The script makes network namespaces, so it runs as root.
+        # The script makes network namespaces, so it runs as root. The runner
+        # caps the hard open file limit at 65536, also for root.
         run: |
-          sudo env "PATH=$PATH" \
+          sudo prlimit --nofile=1000000:1000000 env "PATH=$PATH" \
             ROOT="$RUNNER_TEMP/bmm-fork" \
             BITCOIND="$RUNNER_TEMP/bitcoin-bins/bitcoind" \
             BITCOIN_CLI="$RUNNER_TEMP/bitcoin-bins/bitcoin-cli" \
