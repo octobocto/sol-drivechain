@@ -148,6 +148,7 @@ claim_slot() {
 
 # Mines until the enforcer wallet holds the coins of the faucet and a margin.
 # A coinbase takes 100 blocks to mature, so a fresh chain mines a few hundred.
+# The regtest subsidy halves each 150 blocks, so a tall chain pays no coinbase.
 fund_wallet() {
   local want balance
   want=$(( (FAUCET_BTC + 10) * 100000000 ))
@@ -174,6 +175,7 @@ fund_faucet() {
     echo "the faucet holds $balance lamports"
     return 0
   fi
+  fund_wallet
   echo "pegging $FAUCET_BTC BTC into the faucet $pubkey"
   "$D" deposit $E --pubkey "$pubkey" --sats "$want" >/dev/null
   "$D" mine $E --blocks 2 --address "$(new_address)" >/dev/null
@@ -206,10 +208,10 @@ up() {
 
   echo "== the sidechain slot"
   claim_slot
-  fund_wallet
 
   echo "== the Solana chain"
   if [ ! -d "$ROOT/ledger" ]; then
+    fund_wallet
     NETWORK=regtest LEDGER="$ROOT/ledger" KEYS="$ROOT/keys" \
       ECASH_START_HEIGHT="$(btc getblockcount)" BMM_SKIP_BLOCKS=2 \
       SIDECHAIN_SLOT="$SLOT" BMM_CONFIRMATIONS="$BMM_CONFIRMATIONS" \
