@@ -79,7 +79,7 @@ start_process() {
     return 0
   fi
   mkdir -p "$RUN"
-  nohup "$@" > "$ROOT/$name.log" 2>&1 &
+  nohup "$@" >> "$ROOT/$name.log" 2>&1 &
   echo $! > "$pid_file"
   echo "$name runs as $(cat "$pid_file")"
 }
