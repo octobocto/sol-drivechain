@@ -14,7 +14,8 @@
 #
 # 3. Every fee goes to the bridge treasury, not to the leader.
 # 4. A simple vote pays no signature fee only when its vote account holds stake
-#    and its authorized voter signs it.
+#    and its authorized voter signs it. Its fee payer can hold no lamports, so
+#    an empty identity still votes and the stake root still moves.
 # 5. The crate `sol-drivechain-bmm` reads the active eCash chain from the
 #    local enforcer. Before a `settle_bmm` runs, the bank asks it for the
 #    commitment of that eCash block, and it puts the answer into the
