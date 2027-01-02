@@ -33,7 +33,7 @@
 # force-push it, raise AGAVE_COMMIT, and run this again.
 set -euo pipefail
 
-AGAVE_COMMIT="${AGAVE_COMMIT:-092a4b44484473a7ae98a799b21b1e149df0462c}"
+AGAVE_COMMIT="${AGAVE_COMMIT:-8b08fca9958a52e701327ad0baa50039747568bd}"
 AGAVE_BRANCH="${AGAVE_BRANCH:-sol-drivechain}"
 AGAVE_DIR="${AGAVE_DIR:-$HOME/src/agave}"
 AGAVE_REPO="${AGAVE_REPO:-https://github.com/clankerino/agave.git}"

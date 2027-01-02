@@ -270,7 +270,7 @@ start_bid_loop() {
   nohup "$D" bmm --network regtest --enforcer-url "$ENFORCER_URL" --solana-rpc-url "$SOLANA_URL" \
     --slot "$SLOT" --program-id "$PROGRAM_ID" \
     --identity "$ROOT/keys/validator-identity.json" \
-    --confirmations "$BMM_CONFIRMATIONS" --min-bid-sats 1 --max-bid-sats 100000000 --interval-secs 1 \
+    --confirmations "$BMM_CONFIRMATIONS" --max-bid-sats 100000000 --interval-secs 1 \
     >> "$ROOT/bmm.log" 2>&1 &
   BMM_PID=$!
   PIDS+=("$BMM_PID")
@@ -398,6 +398,14 @@ earn_fees() {
   done
 }
 
+step "a transfer pays the genesis fee of 10 lamports per signature"
+USER_BEFORE="$(lamports_of "$USER_PUBKEY")"
+"$SOLANA" -u "$SOLANA_URL" transfer --keypair "$USER_KEY" "$ORACLE_PUBKEY" 0.000000001 >/dev/null
+USER_AFTER="$(lamports_of "$USER_PUBKEY")"
+[ $((USER_BEFORE - USER_AFTER)) = 11 ] || \
+  fail "a 1 lamport transfer took $((USER_BEFORE - USER_AFTER)) lamports, not 1 + 10"
+echo "PASS: a 1 lamport transfer with one signature took 11 lamports"
+
 # A second validator with no vote proves the replay side of the pre-check. It
 # marks a block dead if its own enforcer answers another way.
 step "a second validator joins and replays"
@@ -479,7 +487,7 @@ NO_COLOR=1 nohup "$D" bmm --network regtest --enforcer-url "$ENFORCER_URL" \
   --solana-rpc-url "$SOLANA_URL" \
   --slot "$SLOT" --program-id "$PROGRAM_ID" \
   --identity "$ROOT/keys/validator-identity.json" \
-  --confirmations "$BMM_CONFIRMATIONS" --min-bid-sats 1 --max-bid-sats 100000000 --interval-secs 1 \
+  --confirmations "$BMM_CONFIRMATIONS" --max-bid-sats 100000000 --interval-secs 1 \
   --rpc-listen "127.0.0.1:$BMM_RPC_PORT" --no-bid \
   > "$ROOT/bmm-rpc.log" 2>&1 &
 BMM_PID=$!

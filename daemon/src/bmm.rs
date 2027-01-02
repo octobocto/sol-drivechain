@@ -45,8 +45,6 @@ pub struct Settings {
     pub confirmations: u64,
     /// The part of the fee income of one block that one bid offers, in percent.
     pub bid_percent: u64,
-    /// The loop makes no bid below this amount.
-    pub min_bid_sats: u64,
     /// No bid and no template offers more than this amount.
     pub max_bid_sats: u64,
     pub interval: Duration,
@@ -73,7 +71,7 @@ pub enum BmmError {
     PairRefused { height: u64, answers: Vec<String> },
     #[error("the bid percent is {0}, and it must be from 1 to 100")]
     BadBidPercent(u64),
-    #[error("the max bid is {max} sats, and it must be at least 1 and at least the min bid of {min} sats")]
+    #[error("the max bid is {max} sats, and it must be at least the relay floor of {min} sats")]
     BadMaxBid { max: u64, min: u64 },
     #[error("the validator sent a block of slot {slot} that does not decode: {reason}")]
     BadBlock { slot: u64, reason: &'static str },
@@ -169,17 +167,36 @@ impl FeeHistory {
     }
 }
 
-/// The bid for a block that earns `income_lamports`, at most `max_bid_sats`.
-/// `None` means no bid.
-pub fn bid_sats(
-    income_lamports: u64,
-    bid_percent: u64,
-    min_bid_sats: u64,
-    max_bid_sats: u64,
-) -> Option<u64> {
+/// Bitcoin Core `DEFAULT_MIN_RELAY_TX_FEE`, in sats per 1000 vbytes.
+const MIN_RELAY_SATS_PER_KVB: u64 = 100;
+
+/// The weight of the BMM request of the enforcer: one P2WPKH input, the M8
+/// output at index 0, and one P2WPKH change output.
+const BMM_REQUEST_WEIGHT: u64 = {
+    const SEGWIT_MARKER_AND_FLAG: u64 = 2;
+    // version, input count, output count, locktime
+    const FRAME: u64 = 4 + 1 + 1 + 4;
+    // outpoint, empty script, sequence
+    const P2WPKH_INPUT: u64 = 36 + 1 + 4;
+    // item count, DER signature of at most 72 bytes, compressed pubkey
+    const P2WPKH_WITNESS: u64 = 1 + (1 + 72) + (1 + 33);
+    // value, script length, OP_RETURN, push, tag, slot, h*, prev hash
+    const M8_OUTPUT: u64 = 8 + 1 + 1 + 1 + 3 + 1 + 32 + 32;
+    const P2WPKH_OUTPUT: u64 = 8 + 1 + 22;
+    (FRAME + P2WPKH_INPUT + M8_OUTPUT + P2WPKH_OUTPUT) * 4 + SEGWIT_MARKER_AND_FLAG + P2WPKH_WITNESS
+};
+
+/// The lowest bid that eCash relays. The bid is the whole fee of the request.
+pub const MIN_BID_SATS: u64 =
+    (MIN_RELAY_SATS_PER_KVB * BMM_REQUEST_WEIGHT.div_ceil(4)).div_ceil(1000);
+
+/// The bid for a block that earns `income_lamports`: its percent of the
+/// income, at least `MIN_BID_SATS` and at most `max_bid_sats`. The bidder pays
+/// the part above the income. `None` means no bid.
+pub fn bid_sats(income_lamports: u64, bid_percent: u64, max_bid_sats: u64) -> Option<u64> {
     let income_sats = income_lamports / bridge::LAMPORTS_PER_SAT;
-    let bid = (income_sats.saturating_mul(bid_percent) / 100).min(max_bid_sats);
-    (bid >= min_bid_sats && bid > 0).then_some(bid)
+    let bid = (income_sats.saturating_mul(bid_percent) / 100).max(MIN_BID_SATS);
+    (MIN_BID_SATS <= max_bid_sats).then(|| bid.min(max_bid_sats))
 }
 
 /// True when a leader accepts a settle of `height` at eCash tip `tip_height`:
@@ -197,7 +214,6 @@ pub struct BidRules {
     pub payee: Pubkey,
     pub confirmations: u64,
     pub bid_percent: u64,
-    pub min_bid_sats: u64,
     pub max_bid_sats: u64,
 }
 
@@ -207,10 +223,10 @@ impl BidRules {
         if !(1..=100).contains(&self.bid_percent) {
             return Err(BmmError::BadBidPercent(self.bid_percent));
         }
-        if self.max_bid_sats == 0 || self.max_bid_sats < self.min_bid_sats {
+        if self.max_bid_sats < MIN_BID_SATS {
             return Err(BmmError::BadMaxBid {
                 max: self.max_bid_sats,
-                min: self.min_bid_sats,
+                min: MIN_BID_SATS,
             });
         }
         Ok(())
@@ -284,18 +300,11 @@ impl Memory {
         }
         let tip_height = u64::from(tip.1);
         self.history.observe(tip_height, earned);
-        let fees = self
+        let income = self
             .history
             .income_per_block(tip_height, earned, rules.confirmations + 1)
-            .and_then(|income| {
-                bid_sats(
-                    income,
-                    rules.bid_percent,
-                    rules.min_bid_sats,
-                    rules.max_bid_sats,
-                )
-            })
             .unwrap_or(0);
+        let fees = bid_sats(income, rules.bid_percent, rules.max_bid_sats).unwrap_or(0);
         self.fees = Some((tip.0, fees));
         fees
     }
@@ -876,7 +885,6 @@ pub async fn run(settings: Settings, identity: Keypair) -> Result<(), BmmError> 
         payee: identity.pubkey(),
         confirmations: settings.confirmations,
         bid_percent: settings.bid_percent,
-        min_bid_sats: settings.min_bid_sats,
         max_bid_sats: settings.max_bid_sats,
     };
     rules.check()?;
@@ -1813,37 +1821,38 @@ mod tests {
 
     #[test]
     fn a_bid_offers_its_percent_of_one_block_of_fees_in_sats() {
-        assert_eq!(bid_sats(10_000_000, 90, 1, u64::MAX), Some(900_000));
+        assert_eq!(bid_sats(10_000_000, 90, u64::MAX), Some(900_000));
     }
 
     #[test]
-    fn fees_below_the_minimum_give_no_bid() {
-        assert_eq!(bid_sats(10_000, 90, 1_000, u64::MAX), None);
+    fn the_relay_floor_is_19_sats_for_a_189_vbyte_request() {
+        assert_eq!(BMM_REQUEST_WEIGHT.div_ceil(4), 189);
+        assert_eq!(MIN_BID_SATS, 19);
     }
 
     #[test]
-    fn no_fees_give_no_bid() {
-        assert_eq!(bid_sats(0, 100, 0, u64::MAX), None);
+    fn fees_below_the_relay_floor_bid_the_floor() {
+        assert_eq!(bid_sats(10, 90, u64::MAX), Some(MIN_BID_SATS));
+        assert_eq!(bid_sats(0, 100, u64::MAX), Some(MIN_BID_SATS));
+    }
+
+    #[test]
+    fn a_max_bid_below_the_relay_floor_gives_no_bid() {
+        assert_eq!(bid_sats(10_000_000, 90, MIN_BID_SATS - 1), None);
+        assert_eq!(bid_sats(0, 90, MIN_BID_SATS), Some(MIN_BID_SATS));
     }
 
     #[test]
     fn the_max_bid_caps_each_bid() {
-        assert_eq!(bid_sats(10_000_000, 90, 1, 5_000), Some(5_000));
-        assert_eq!(bid_sats(u64::MAX, 100, 1, 5_000), Some(5_000));
+        assert_eq!(bid_sats(10_000_000, 90, 5_000), Some(5_000));
+        assert_eq!(bid_sats(u64::MAX, 100, 5_000), Some(5_000));
     }
 
     #[test]
     fn the_rules_refuse_a_max_bid_that_allows_no_bid() {
         assert!(rules().check().is_ok());
-        let zero = BidRules {
-            max_bid_sats: 0,
-            min_bid_sats: 0,
-            ..rules()
-        };
-        assert!(matches!(zero.check(), Err(BmmError::BadMaxBid { .. })));
         let below = BidRules {
-            max_bid_sats: 10,
-            min_bid_sats: 11,
+            max_bid_sats: MIN_BID_SATS - 1,
             ..rules()
         };
         assert!(matches!(below.check(), Err(BmmError::BadMaxBid { .. })));
@@ -1895,7 +1904,6 @@ mod tests {
             payee: Pubkey::new_from_array([7u8; 32]),
             confirmations: 6,
             bid_percent: 50,
-            min_bid_sats: 1,
             max_bid_sats: 1_000_000,
         }
     }
@@ -1914,10 +1922,10 @@ mod tests {
     }
 
     #[test]
-    fn no_history_gives_zero_fees() {
+    fn no_history_bids_the_relay_floor() {
         let mut memory = Memory::default();
         let tip = (BlockHash::from_byte_array([1u8; 32]), 100);
-        assert_eq!(memory.fees_at(tip, 7_000_000, &rules()), 0);
+        assert_eq!(memory.fees_at(tip, 7_000_000, &rules()), MIN_BID_SATS);
     }
 
     #[test]
@@ -2272,9 +2280,9 @@ mod tests {
             generation: 1,
             total: 7_000_000,
         };
-        assert_eq!(memory.fees_at(tip, rolled, &rules()), 0);
+        assert_eq!(memory.fees_at(tip, rolled, &rules()), MIN_BID_SATS);
         let next = (BlockHash::from_byte_array([2u8; 32]), 101);
-        assert_eq!(memory.fees_at(next, rolled, &rules()), 0);
+        assert_eq!(memory.fees_at(next, rolled, &rules()), MIN_BID_SATS);
     }
 
     #[test]

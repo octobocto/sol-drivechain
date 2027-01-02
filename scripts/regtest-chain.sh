@@ -237,7 +237,7 @@ up() {
   start_process bmm "$D" bmm --network regtest --enforcer-url "$ENFORCER_URL" \
     --solana-rpc-url "$SOLANA_URL" --slot "$SLOT" --program-id "$(program_id)" \
     --identity "$ROOT/keys/validator-identity.json" \
-    --confirmations "$BMM_CONFIRMATIONS" --min-bid-sats 1 --max-bid-sats 100000000 \
+    --confirmations "$BMM_CONFIRMATIONS" --max-bid-sats 100000000 \
     --interval-secs 2
   start_process miner bash "$0" mine-loop
 

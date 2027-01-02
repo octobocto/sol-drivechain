@@ -231,8 +231,9 @@ commitments than the honest bidders since the split.
    of the branch that its validator follows, at `processed`. It takes the
    newest block whose bank passes rule 3 for height T + 1, and it sends one
    BMM request with h* for that block. The bid is a part of the median fee
-   income of one eCash block over the last N + 1 blocks, and at most
-   `--max-bid-sats`. The loop counts only the fees that the blocks paid into
+   income of one eCash block over the last N + 1 blocks, at least the 19
+   sats that eCash relays, and at most `--max-bid-sats`. The bidder pays the
+   part above the income. The loop counts only the fees that the blocks paid into
    the treasury, from `getBlock`. A transfer to the treasury is no fee, and
    one block with a high fee does not move the median. `getBlock` needs
    `--enable-rpc-transaction-history`, and `run-validator.sh` sets it.

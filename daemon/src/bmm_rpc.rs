@@ -476,7 +476,6 @@ mod tests {
                 payee: payee(),
                 confirmations: 6,
                 bid_percent: 50,
-                min_bid_sats: 1,
                 max_bid_sats: 1_000_000,
             },
             sidechain_id: 8,
@@ -524,7 +523,7 @@ mod tests {
                 &payee()
             )))
         );
-        assert_eq!(template["fees_sats"], json!(0));
+        assert_eq!(template["fees_sats"], json!(crate::bmm::MIN_BID_SATS));
         assert_eq!(server.chain.with(|fake| fake.published.clone()), [pair()]);
         assert_eq!(
             server.memory.lock().await.pair(&pair().commitment()),

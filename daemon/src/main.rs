@@ -412,8 +412,6 @@ enum Command {
         /// The part of the fee income of one block that one bid offers.
         #[arg(long, default_value_t = 90)]
         bid_percent: u64,
-        #[arg(long, default_value_t = 1_000)]
-        min_bid_sats: u64,
         /// No bid and no template offers more sats than this.
         #[arg(long)]
         max_bid_sats: u64,
@@ -1261,7 +1259,6 @@ fn main() -> Result<(), CliError> {
             identity,
             confirmations,
             bid_percent,
-            min_bid_sats,
             max_bid_sats,
             interval_secs,
             rpc_listen,
@@ -1279,7 +1276,6 @@ fn main() -> Result<(), CliError> {
                 program_id,
                 confirmations,
                 bid_percent,
-                min_bid_sats,
                 max_bid_sats,
                 interval: Duration::from_secs(interval_secs.max(1)),
                 rpc_listen,
